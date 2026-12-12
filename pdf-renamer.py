@@ -52,7 +52,39 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_PATH = SCRIPT_DIR / '.env'
 DEFAULT_YAML_PATH = SCRIPT_DIR / 'rename_rules.yaml'
 DEFAULT_IMAGE_PATH = SCRIPT_DIR / 'temp_images'
-APP_VERSION = "2025年6月4日バージョン（パフォーマンス最適化版・GPT-5対応・高速処理）"
+APP_VERSION = "2025年6月4日バージョン（パフォーマンス最適化版・GPT-6対応・高速処理）"
+DEFAULT_OPENAI_MODEL = "gpt-6.1-terra"
+LIGHT_OPENAI_MODEL = "gpt-6-luna"
+# 2026-12-11 に API から停止したモデル。公式の後継へ読み替える。
+RETIRED_OPENAI_MODELS = {
+    "gpt-5": "gpt-6.2-sol",
+    "gpt-5-2025-08-07": "gpt-6.2-sol",
+    "gpt-5-mini": "gpt-6.1-terra",
+    "gpt-5-mini-2025-08-07": "gpt-6.1-terra",
+    "gpt-5-nano": "gpt-6-luna",
+    "gpt-5-nano-2025-08-07": "gpt-6-luna",
+}
+
+
+def resolve_openai_model(model):
+    """廃止済みモデル名を、現在使える後継モデルへ読み替える。"""
+    if not model:
+        return DEFAULT_OPENAI_MODEL
+    return RETIRED_OPENAI_MODELS.get(model, model)
+
+
+def openai_chat_kwargs(model, temperature):
+    """Chat Completions に渡すモデル別パラメータを返す。
+
+    GPT-6 は推論が有効なあいだ temperature を拒否する。
+    ファイル名のぶれを抑えるため推論を止め、設定された temperature を使う。
+    """
+    kwargs = {"temperature": temperature}
+    if isinstance(model, str) and model.startswith("gpt-6"):
+        kwargs["reasoning_effort"] = "none"
+    elif isinstance(model, str) and model.startswith("gpt-5"):
+        kwargs["temperature"] = 1.0
+    return kwargs
 
 # ログの設定
 log_file_path = os.path.join(SCRIPT_DIR, "pdf-renamer.log")
@@ -110,7 +142,13 @@ class ConfigManager:
             self.config['POPPLER_PATH'] = self._find_poppler_path()
             
             # AIモデル設定
-            self.config['OPENAI_MODEL'] = os.getenv('OPENAI_MODEL', 'gpt-5-mini')
+            raw_model = os.getenv('OPENAI_MODEL', DEFAULT_OPENAI_MODEL)
+            resolved_model = resolve_openai_model(raw_model)
+            if resolved_model != raw_model:
+                logger.warning(
+                    f"OpenAIモデル {raw_model} は廃止済みです。{resolved_model} を使用します"
+                )
+            self.config['OPENAI_MODEL'] = resolved_model
             self.config['OPENAI_TEMPERATURE'] = float(os.getenv('OPENAI_TEMPERATURE', '0.0'))
             
             # オプション設定
@@ -125,7 +163,10 @@ class ConfigManager:
             logger.info(f"設定を{self.env_path}から読み込みました")
             logger.debug("現在の設定値:")
             for k, v in self.config.items():
-                logger.debug(f"  {k} = {v}")
+                if k == 'OPENAI_API_KEY' and v:
+                    logger.debug(f"  {k} = (設定済み)")
+                else:
+                    logger.debug(f"  {k} = {v}")
             
         except Exception as e:
             logger.error(f"設定の読み込みエラー: {e}")
@@ -219,6 +260,48 @@ class ConfigManager:
         except Exception as e:
             logger.error(f"設定の保存エラー: {e}")
             raise
+
+def _eitaikyo_addressee(ocr_text):
+    """永代経法要のご案内で、法名・俗名より前にある宛名（様）を返す。"""
+    if not ocr_text:
+        return None
+    head = ocr_text
+    cut = len(head)
+    for marker in ("法名", "俗名"):
+        idx = head.find(marker)
+        if idx != -1:
+            cut = min(cut, idx)
+    head = head[:cut]
+    pattern = re.compile(
+        r'([一-龥々〆ヵヶぁ-んァ-ヶー]{1,10}'
+        r'(?:[\s　]+[一-龥々〆ヵヶぁ-んァ-ヶー]{1,10})?)\s*様'
+    )
+    names = []
+    for line in head.splitlines():
+        match = pattern.fullmatch(line.strip())
+        if not match:
+            continue
+        name = re.sub(r'[\s　]+', '', match.group(1))
+        if len(name) < 2 or name in ("皆", "各位"):
+            continue
+        names.append(name)
+    return names[-1] if names else None
+
+
+def fill_eitaikyo_mourner_from_addressee(filename, ocr_text):
+    """喪主が不明の永代経法要案内は、宛名を喪主にする。"""
+    if not filename or "（不明）" not in filename:
+        return filename
+    if "永代経法要のご案内" not in filename:
+        return filename
+    mourner = _eitaikyo_addressee(ocr_text)
+    if not mourner:
+        return filename
+    outside = filename.split("（", 1)[0]
+    if mourner in outside:
+        return filename
+    return filename.replace("（不明）", f"（{mourner}）", 1)
+
 
 def _zero_pad_shuho_month(filename):
     """宗報の月を2桁のゼロ埋めにする。"""
@@ -721,13 +804,13 @@ class PDFProcessor:
                     self.status_queue.put(f"適用ルール: {rule_description}")
             
             # OpenAI APIにリクエスト
+            temperature = self.config_manager.get('OPENAI_TEMPERATURE')
             try:
-                # GPT-5モデルの場合はtemperatureを調整
-                temperature = self.config_manager.get('OPENAI_TEMPERATURE')
-                if current_model.startswith('gpt-5'):
-                    # GPT-5モデルはtemperature=1.0のみサポート
-                    temperature = 1.0
-                    logger.info(f"GPT-5モデルのため、temperatureを1.0に調整: {current_model}")
+                chat_kwargs = openai_chat_kwargs(current_model, temperature)
+                if chat_kwargs.get("reasoning_effort") == "none":
+                    logger.info(
+                        f"GPT-6モデルのため reasoning_effort=none、temperature={chat_kwargs['temperature']} を使用: {current_model}"
+                    )
                 
                 response = self.openai_client.chat.completions.create(
                     model=current_model,
@@ -735,7 +818,7 @@ class PDFProcessor:
                         {"role": "system", "content": "あなたは文書の内容を分析し、適切なファイル名を生成する専門家です。必ずJSONのみで応答し、filenameキーにファイル名を入れてください。情報が不足していても必ずファイル名を生成し、謝罪や質問はしないでください。"},
                         {"role": "user", "content": prompt}
                     ],
-                    temperature=temperature
+                    **chat_kwargs
                 )
             except Exception as api_error:
                 logger.error(f"OpenAI API呼び出しエラー: {api_error}")
@@ -746,25 +829,24 @@ class PDFProcessor:
                 if "insufficient_quota" in api_error_str or "exceeded your current quota" in api_error_str:
                     raise api_error
                 
-                # GPT-5-nanoが利用できない場合はGPT-5-miniにフォールバック
-                if current_model == "gpt-5-nano":
-                    logger.warning("GPT-5-nanoが利用できません。GPT-5-miniにフォールバックします。")
-                    self.status_queue.put("警告: GPT-5-nanoが利用できません。GPT-5-miniに切り替えます。")
+                # 軽量モデルが使えない場合は推奨モデルで再試行
+                if current_model == LIGHT_OPENAI_MODEL:
+                    logger.warning(f"{LIGHT_OPENAI_MODEL}が利用できません。{DEFAULT_OPENAI_MODEL}にフォールバックします。")
+                    self.status_queue.put(f"警告: {LIGHT_OPENAI_MODEL}が利用できません。{DEFAULT_OPENAI_MODEL}に切り替えます。")
                     
-                    # GPT-5-miniで再試行
                     try:
                         response = self.openai_client.chat.completions.create(
-                            model="gpt-5-mini",
+                            model=DEFAULT_OPENAI_MODEL,
                             messages=[
                                 {"role": "system", "content": "あなたは文書の内容を分析し、適切なファイル名を生成する専門家です。必ずJSONのみで応答し、filenameキーにファイル名を入れてください。情報が不足していても必ずファイル名を生成し、謝罪や質問はしないでください。"},
                                 {"role": "user", "content": prompt}
                             ],
-                            temperature=1.0  # GPT-5-miniはtemperature=1.0のみサポート
+                            **openai_chat_kwargs(DEFAULT_OPENAI_MODEL, temperature)
                         )
-                        logger.info("GPT-5-miniでの再試行が成功しました")
-                        self.status_queue.put("GPT-5-miniでの処理が成功しました")
+                        logger.info(f"{DEFAULT_OPENAI_MODEL}での再試行が成功しました")
+                        self.status_queue.put(f"{DEFAULT_OPENAI_MODEL}での処理が成功しました")
                     except Exception as fallback_error:
-                        logger.error(f"GPT-5-miniでの再試行も失敗: {fallback_error}")
+                        logger.error(f"{DEFAULT_OPENAI_MODEL}での再試行も失敗: {fallback_error}")
                         raise fallback_error
                 else:
                     # その他のモデルの場合はエラーをそのまま投げる
@@ -777,7 +859,11 @@ class PDFProcessor:
                 logger.error(f"AI応答から有効なファイル名を抽出できませんでした: {result[:500]!r}")
                 self.status_queue.put("AIが有効なファイル名を返せませんでした（OCR情報不足または応答形式不正）")
                 return None
-            return filename
+            corrected = fill_eitaikyo_mourner_from_addressee(filename, ocr_text)
+            if corrected != filename:
+                logger.info(f"喪主が不明のため宛名を使用: {filename} -> {corrected}")
+                self.status_queue.put(f"喪主が不明のため宛名を使用: {corrected}")
+            return corrected
                 
 
         except Exception as e:
@@ -1184,7 +1270,7 @@ class PDFRenamerApp:
         # AIモデル情報ラベル
         self.ai_model_label = ttk.Label(
             main_frame,
-            text=f"現在のAIモデル: {self.config_manager.get('OPENAI_MODEL', 'gpt-5-mini')}",
+            text=f"現在のAIモデル: {self.config_manager.get('OPENAI_MODEL', DEFAULT_OPENAI_MODEL)}",
             font=("", 8),
             foreground="blue"
         )
@@ -1252,20 +1338,20 @@ class PDFRenamerApp:
         settings_menu.add_cascade(label="AIモデル", menu=self.model_menu)
         
         # モデル選択用の変数
-        self.model_var = tk.StringVar(value=self.config_manager.get('OPENAI_MODEL', 'gpt-5-mini'))
+        self.model_var = tk.StringVar(value=self.config_manager.get('OPENAI_MODEL', DEFAULT_OPENAI_MODEL))
         
         # ラジオボタンスタイルのメニューアイテム
         self.model_menu.add_radiobutton(
-            label="GPT-5-mini (推奨)", 
+            label="GPT-6.1 Terra (推奨)", 
             variable=self.model_var, 
-            value="gpt-5-mini",
-            command=lambda: self._set_ai_model("gpt-5-mini")
+            value=DEFAULT_OPENAI_MODEL,
+            command=lambda: self._set_ai_model(DEFAULT_OPENAI_MODEL)
         )
         self.model_menu.add_radiobutton(
-            label="GPT-5-nano (軽量)", 
+            label="GPT-6 Luna (軽量)", 
             variable=self.model_var, 
-            value="gpt-5-nano",
-            command=lambda: self._set_ai_model("gpt-5-nano")
+            value=LIGHT_OPENAI_MODEL,
+            command=lambda: self._set_ai_model(LIGHT_OPENAI_MODEL)
         )
         self.model_menu.add_separator()
         self.model_menu.add_command(label="モデル確認", command=self._check_current_model)
@@ -1630,7 +1716,7 @@ class PDFRenamerApp:
             "OCR、Google Cloud Vision、およびOpenAIを使用して\n"
             "PDFファイルを内容に基づいて自動的にリネームするツール\n\n"
             "パフォーマンス最適化版\n"
-            "対応モデル: GPT-5-mini, GPT-5-nano\n"
+            "対応モデル: GPT-6.1 Terra, GPT-6 Luna\n"
             "モデル選択: 有効"
         )
         
@@ -1646,8 +1732,8 @@ class PDFRenamerApp:
 
 AIモデル設定:
 - 設定メニューから「AIモデル」を選択
-- GPT-5-mini (推奨): 高速で効率的な処理
-- GPT-5-nano (軽量): 超軽量で低コストな処理
+- GPT-6.1 Terra (推奨): 高速で効率的な処理
+- GPT-6 Luna (軽量): 超軽量で低コストな処理
 - モデル確認: 現在のモデルの利用可能性をテスト
 - 利用可能モデル一覧: 実際に利用可能なモデルを確認
 
@@ -1667,7 +1753,7 @@ AIモデル設定:
 - Visionクライアントの再利用によるAPI呼び出し最適化
 - 一時ファイルの効率的な管理
 - ステータス更新の最適化（バッチ処理）
-- GPT-5-miniとGPT-5-nanoの選択可能
+- GPT-6.1 TerraとGPT-6 Lunaの選択可能
 - モデル選択機能を有効化
         """
         messagebox.showinfo("使い方", help_text)
@@ -1677,7 +1763,7 @@ AIモデル設定:
         # モデルの存在確認
         if not self._check_model_availability(model):
             self._add_to_status(f"警告: {model}が利用できない可能性があります")
-            self._add_to_status("GPT-5-miniにフォールバックすることをお勧めします")
+            self._add_to_status(f"{DEFAULT_OPENAI_MODEL} に切り替えることをお勧めします")
         
         self.config_manager.set('OPENAI_MODEL', model)
         self.config_manager.save_config()
@@ -1690,42 +1776,26 @@ AIモデル設定:
         self.model_var.set(model)
         
         # モデル変更後の説明を追加
-        if model == "gpt-5-mini":
-            self._add_to_status("GPT-5-mini: 高速で効率的な処理が可能です")
-        elif model == "gpt-5-nano":
-            self._add_to_status("GPT-5-nano: 超軽量で低コストな処理が可能です")
+        if model == DEFAULT_OPENAI_MODEL:
+            self._add_to_status("GPT-6.1 Terra: 高速で効率的な処理が可能です")
+        elif model == LIGHT_OPENAI_MODEL:
+            self._add_to_status("GPT-6 Luna: 超軽量で低コストな処理が可能です")
     
     def _check_model_availability(self, model):
         """モデルの利用可能性を確認します。"""
         try:
             # 簡単なテストリクエストでモデルの存在を確認
             test_client = OpenAI(api_key=self.config_manager.get('OPENAI_API_KEY'))
-            
-            # GPT-5モデルの場合はtemperatureを調整
-            temperature = 0.0
-            if model.startswith('gpt-5'):
-                temperature = 1.0
-                logger.info(f"GPT-5モデルのため、temperatureを1.0に調整: {model}")
-            
-            # GPT-5モデルの場合はmax_completion_tokensを使用
-            if model.startswith('gpt-5'):
-                test_response = test_client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "user", "content": "test"}
-                    ],
-                    max_completion_tokens=10,
-                    temperature=temperature
-                )
-            else:
-                test_response = test_client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "user", "content": "test"}
-                    ],
-                    max_tokens=1,
-                    temperature=temperature
-                )
+            temperature = self.config_manager.get('OPENAI_TEMPERATURE', 0.2)
+            chat_kwargs = openai_chat_kwargs(model, temperature)
+            chat_kwargs["max_completion_tokens"] = 16
+            test_client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "user", "content": "test"}
+                ],
+                **chat_kwargs
+            )
             logger.info(f"モデル {model} の利用可能性確認: 成功")
             return True
         except Exception as e:
@@ -1775,15 +1845,15 @@ AIモデル設定:
             # 一般的な原因と対処法を表示
             self._add_to_status("")
             self._add_to_status("AIモデルが利用できない一般的な原因:")
-            self._add_to_status("1. モデル名が間違っている (正しい名前: gpt-5-mini, gpt-5-nano)")
+            self._add_to_status("1. モデル名が間違っている、または廃止済み (正しい名前: gpt-6.1-terra, gpt-6-luna)")
             self._add_to_status("2. アカウントの利用制限")
             self._add_to_status("3. APIキーの権限不足")
             self._add_to_status("4. インターネット接続の問題")
-            self._add_to_status("5. GPT-5モデルはtemperature=1.0のみサポート")
+            self._add_to_status("5. GPT-6は推論中に temperature を受け付けない")
             self._add_to_status("")
             self._add_to_status("対処法:")
-            self._add_to_status("- GPT-5-miniを使用する (推奨)")
-            self._add_to_status("- GPT-5-nanoを使用する (軽量)")
+            self._add_to_status("- GPT-6.1 Terraを使用する (推奨)")
+            self._add_to_status("- GPT-6 Lunaを使用する (軽量)")
             self._add_to_status("- OpenAIの公式サイトで利用可能なモデルを確認")
             self._add_to_status("- APIキーの権限を確認")
             self._add_to_status("- 利用可能モデル一覧で確認")
@@ -1792,8 +1862,8 @@ AIモデル設定:
                 "モデル確認", 
                 f"{current_model} は利用できません。\n\n"
                 "詳細なエラー情報はステータス画面とログファイルを確認してください。\n\n"
-                "GPT-5-miniに切り替えることをお勧めします。\n"
-                "設定メニューから「AIモデル」→「GPT-5-mini (推奨)」を選択してください。"
+                "GPT-6.1 Terraに切り替えることをお勧めします。\n"
+                "設定メニューから「AIモデル」→「GPT-6.1 Terra (推奨)」を選択してください。"
             )
     
     def _list_available_models(self):
@@ -1819,10 +1889,10 @@ AIモデル設定:
                 # 推奨モデルを表示
                 self._add_to_status("")
                 self._add_to_status("推奨モデル:")
-                if "gpt-5-mini" in gpt_models:
-                    self._add_to_status("  - gpt-5-mini (高速・効率的)")
-                if "gpt-5-nano" in gpt_models:
-                    self._add_to_status("  - gpt-5-nano (超軽量・低コスト)")
+                if DEFAULT_OPENAI_MODEL in gpt_models:
+                    self._add_to_status("  - gpt-6.1-terra (高速・効率的)")
+                if LIGHT_OPENAI_MODEL in gpt_models:
+                    self._add_to_status("  - gpt-6-luna (超軽量・低コスト)")
                 if "gpt-4o" in gpt_models:
                     self._add_to_status("  - gpt-4o (高品質)")
                     
@@ -1837,13 +1907,13 @@ AIモデル設定:
             
             # 一般的なモデル名を表示
             self._add_to_status("")
-            self._add_to_status("一般的なGPT-5モデル名:")
-            self._add_to_status("  - gpt-5-mini (軽量版・推奨)")
-            self._add_to_status("  - gpt-5-nano (超軽量版)")
+            self._add_to_status("一般的なモデル名:")
+            self._add_to_status("  - gpt-6.1-terra (推奨)")
+            self._add_to_status("  - gpt-6-luna (軽量版)")
             self._add_to_status("  - gpt-4o (高品質版)")
             self._add_to_status("  - gpt-4o-mini (軽量版)")
             self._add_to_status("")
-            self._add_to_status("注意: GPT-5モデルはtemperature=1.0のみサポート")
+            self._add_to_status("注意: GPT-6は推論を止めたときだけ temperature を受け付けます")
             self._add_to_status("正しいモデル名を使用してください")
     
 
